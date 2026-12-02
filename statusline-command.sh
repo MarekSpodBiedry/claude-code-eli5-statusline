@@ -4,6 +4,43 @@
 #
 # JSON is parsed with Python (no jq dependency): one interpreter call emits
 # shell-quoted assignments for every field, which we eval in one shot.
+#
+# ---- USUNIĘTE DLA OSZCZĘDZENIA MIEJSCA (październik 2026) -----------------
+# Gdyby kiedyś trzeba było przywrócić, tak to działało:
+#
+# 1. Emotka przed limitem 5h, zależna od zużycia (kolor liczby został):
+#      >=90 "🚨", >=70 "🔥", >=50 "⚡", reszta "🟢"
+#      rate_segment="${emoji} ${lvl_color}${pct_int}%${RESET}"
+#
+# 2. Znak % po liczbach limitów, np. "40%" i "55%/50%".
+#
+# 3. Nawiasy wokół godziny resetu 5h, np. "(15:00)":
+#      rate_segment="${rate_segment} ${DIM_GRAY}(${reset_str})${RESET}"
+#
+# 4. Emotka przed gałęzią gita:
+#      parts+=("${BOLD_CYAN}🌿 (${branch})${RESET}")
+#
+# 5. Pełna nazwa modelu i effort w nawiasie, np. "Opus 5.5 (1M context) (medium)":
+#      model_name = get("model.display_name") or get("model.id") or "model"
+#      model_segment="${model_segment} (${effort})"
+#    Teraz skracane do "Op5.5[1M] med" (medium->med, xhigh->extr).
+#
+# 6. Limit tygodniowy: etykieta "7d" i dzień resetu, np. "7d 55%/50% (pt)":
+#      days=(pn wt śr cz pt sb nd)
+#      dow=$(date -d "@$seven_reset" +%u)        # 1=pn ... 7=nd
+#      seven_segment="${s_color}7d ${seven_int}%${RESET}${DIM_GRAY}/${seven_expected}%${RESET}"
+#      seven_segment="${seven_segment} ${DIM_GRAY}(${days[$((dow - 1))]})${RESET}"
+#
+# 7. Cache: śnieżynka przed godziną, gdy działa, i napis gdy wygasł:
+#      działa:  cache_segment="${c_color}❄ $(date -d "@$cache_exp" +%H:%M)${RESET}"
+#      wygasł:  cache_segment="${DIM_GRAY}❄ zimny${RESET}"
+#    Teraz: działa = sama godzina, wygasł = szare "○" (bez emotek).
+#    Gałąź była pogrubiona cyjanowa (BOLD_CYAN), teraz jasnoszara (BRANCH).
+#
+# 8. Napis effortu po nazwie modelu, np. "Op5.5[1M] med":
+#      effort = {"medium": "med", "xhigh": "extr"}.get(effort, effort)   # w Pythonie
+#      if [ -n "$effort" ]; then model_segment="${model_segment} ${effort}"; fi
+# ----------------------------------------------------------------------------
 
 input=$(cat)
 
@@ -53,20 +90,107 @@ if not repo_name:
     if not repo_name:
         repo_name = base or "repo"
 
+# ---- where auto-compact kicks in ----
+# Settings files, later ones win: user, project, project-local.
+# A per-model "autoCompactWindow" (modelSettings.<model id>) shrinks the
+# usable window; "autoCompactEnabled": false means the full window counts.
+import os
+window = num("context_window.context_window_size", 0)
+compact_at = window
+settings = {}
+proj = get("workspace.project_dir") or cwd
+for p in (os.path.expanduser("~/.claude/settings.json"),
+          os.path.join(proj, ".claude", "settings.json"),
+          os.path.join(proj, ".claude", "settings.local.json")):
+    try:
+        with open(p, encoding="utf-8") as f:
+            s = json.load(f)
+    except Exception:
+        continue
+    for k, v in s.items():
+        if k == "modelSettings" and isinstance(v, dict):
+            settings.setdefault(k, {}).update(v)
+        else:
+            settings[k] = v
+
+model_id = get("model.id").split("[")[0]  # "claude-opus-5-5[1m]" -> "claude-opus-5-5"
+override = ((settings.get("modelSettings") or {}).get(model_id) or {}).get("autoCompactWindow")
+if not isinstance(override, (int, float)) or isinstance(override, bool):
+    override = None  # e.g. "auto": no fixed number, use the full window
+if settings.get("autoCompactEnabled", True) and override and (not window or override < window):
+    compact_at = override
+
+# bar fills up to the compact point, not to the model's full window
+used_pct = num("context_window.used_percentage", 0)
+if window and compact_at:
+    used_pct = min(100, used_pct * window / compact_at)
+
+def label(n):
+    n = int(n)
+    if n >= 1000000 and n % 1000000 == 0:
+        return "%dM" % (n // 1000000)
+    if n >= 1000000:
+        return "%.1fM" % (n / 1000000)
+    return "%dK" % round(n / 1000)
+
+# "Opus 5.5 (1M context)" -> "Op5.5[1M]", or "[500K]" with a compact override.
+# Anything unrecognised stays as is.
+import re
+model_name = get("model.display_name") or get("model.id") or "model"
+m = re.match(r"([A-Za-z]+)\s+([\d.]+)", model_name)
+if m:
+    model_name = m.group(1)[:2] + m.group(2) + ("[%s]" % label(compact_at) if compact_at else "")
+
+effort = get("effort.level")
+effort = {"medium": "med", "xhigh": "extr"}.get(effort, effort)
+
+# token counts: 4999 stays, 93295 -> 93k, 1234567 -> 1.2M
+def short(n):
+    n = int(n)
+    if n >= 999500:  # would round to "1000k"
+        return "%.1fM" % (n / 1000000)
+    if n >= 5000:
+        return "%dk" % round(n / 1000)
+    return str(n)
+
+# cache lifetime ("1h", "5m") in seconds, for the fading blue
+ttl_seconds = 3600
+ttl = re.fullmatch(r"(\d+)([smh])", str(get("prompt_cache.ttl")))
+if ttl:
+    ttl_seconds = int(ttl.group(1)) * {"s": 1, "m": 60, "h": 3600}[ttl.group(2)]
+
+# 7-day limit pace: how much of the week has passed = how much I "should" have used
+import time
+seven_pct = get("rate_limits.seven_day.used_percentage")
+seven_reset = get("rate_limits.seven_day.resets_at")
+seven_expected = ""
+if seven_pct != "" and seven_reset != "":
+    week = 7 * 24 * 3600
+    passed = time.time() - (float(seven_reset) - week)
+    seven_expected = round(min(max(passed / week, 0), 1) * 100)
+
 out = {
     "cwd":           cwd,
     "repo_name":     repo_name,
-    "used_pct":      num("context_window.used_percentage", 0),
+    "used_pct":      round(used_pct),
     "five_pct":      get("rate_limits.five_hour.used_percentage"),
     "five_reset":    get("rate_limits.five_hour.resets_at"),
     "cost":          get("cost.total_cost_usd"),
     "lines_added":   num("cost.total_lines_added", 0),
     "lines_removed": num("cost.total_lines_removed", 0),
-    "tok_in":        num("context_window.total_input_tokens", 0),
-    "tok_out":       num("context_window.total_output_tokens", 0),
+    "tok_in":        short(num("context_window.total_input_tokens", 0)),
+    "tok_out":       short(num("context_window.total_output_tokens", 0)),
     "tok_cached":    cached,
-    "model_name":    get("model.display_name") or get("model.id") or "model",
-    "effort":        get("effort.level"),
+    "model_name":    model_name,
+    "effort":        effort,
+    "seven_pct":     seven_pct,
+    "seven_reset":   seven_reset,
+    "seven_expected": seven_expected,
+    "cache_warm":    get("prompt_cache.warm"),
+    "cache_exp":     get("prompt_cache.expires_at"),
+    "cache_ttl":     ttl_seconds,
+    "fast_mode":     get("fast_mode"),
+    "pr_number":     get("pr.number"),
 }
 
 for k, v in out.items():
@@ -88,6 +212,12 @@ if [ -n "$cwd" ]; then
   branch=$(git --no-optional-locks -C "$cwd" branch --show-current 2>/dev/null)
 fi
 
+# "*" after the branch when there's anything uncommitted (new files too)
+dirty=""
+if [ -n "$branch" ] && [ -n "$(git --no-optional-locks -C "$cwd" status --porcelain 2>/dev/null | head -1)" ]; then
+  dirty="*"
+fi
+
 # ---- colors (24-bit truecolor) -----------------------------------------
 RESET=$'\033[0m'
 BOLD_YELLOW=$'\033[1;38;2;255;215;0m'
@@ -97,6 +227,7 @@ YELLOW=$'\033[38;2;255;215;0m'
 GREEN=$'\033[38;2;0;200;80m'
 RED=$'\033[38;2;220;40;20m'
 BLUE=$'\033[38;2;90;140;220m'
+BRANCH=$'\033[38;2;190;190;190m'
 MAGENTA=$'\033[1;38;2;220;60;220m'
 
 SEP="${DIM_GRAY} | ${RESET}"
@@ -131,28 +262,83 @@ bar=$(awk -v pct="$used_pct" 'BEGIN{
   print out;
 }')
 
-# ---- 5-hour rate-limit emoji / percentage / reset time ------------------
+# ---- 5-hour rate-limit percentage / reset time ------------------
 rate_segment=""
 if [ -n "$five_pct" ]; then
   pct_int=$(awk -v p="$five_pct" 'BEGIN{printf "%.0f", p}')
   if [ "$pct_int" -ge 90 ]; then
-    emoji="🚨"; lvl_color=$'\033[38;2;220;40;20m'
+    lvl_color=$'\033[38;2;220;40;20m'
   elif [ "$pct_int" -ge 70 ]; then
-    emoji="🔥"; lvl_color=$'\033[38;2;220;120;20m'
+    lvl_color=$'\033[38;2;220;120;20m'
   elif [ "$pct_int" -ge 50 ]; then
-    emoji="⚡"; lvl_color=$'\033[38;2;220;200;0m'
+    lvl_color=$'\033[38;2;220;200;0m'
   else
-    emoji="🟢"; lvl_color=$'\033[38;2;0;200;80m'
+    lvl_color=$'\033[38;2;0;200;80m'
   fi
 
   reset_str=""
   if [ -n "$five_reset" ]; then
-    reset_str=$(TZ="Etc/GMT-2" date -d "@$five_reset" +"%H:%M" 2>/dev/null)
+    # No TZ override: Git Bash follows the Windows time zone (CET/CEST, travel).
+    reset_str=$(date -d "@$five_reset" +"%H:%M" 2>/dev/null)
   fi
 
-  rate_segment="${emoji} ${lvl_color}${pct_int}%${RESET}"
+  rate_segment="${lvl_color}${pct_int}${RESET}"
   if [ -n "$reset_str" ]; then
-    rate_segment="${rate_segment} ${DIM_GRAY}(${reset_str})${RESET}"
+    rate_segment="${rate_segment} ${DIM_GRAY}${reset_str}${RESET}"
+  fi
+fi
+
+# ---- 7-day limit: always shown ---------------------------------------------
+# Shown as used/expected, where expected = share of the week already gone.
+# Ahead of pace: <10 pts yellow, <20 orange, more red.
+# Behind pace (Marek wants to see when he under-uses, 2026-11-05):
+# up to 10 pts behind green, 10+ pts behind teal.
+if [ -n "$seven_pct" ] && [ -n "$seven_expected" ]; then
+  seven_int=$(awk -v p="$seven_pct" 'BEGIN{printf "%.0f", p}')
+  ahead=$((seven_int - seven_expected))
+  if [ "$ahead" -ge 20 ]; then
+    s_color=$'\033[38;2;220;40;20m'
+  elif [ "$ahead" -ge 10 ]; then
+    s_color=$'\033[38;2;220;120;20m'
+  elif [ "$ahead" -gt 0 ]; then
+    s_color=$'\033[38;2;220;200;0m'
+  elif [ "$ahead" -gt -10 ]; then
+    s_color=$'\033[38;2;0;200;80m'
+  else
+    s_color=$'\033[38;2;0;190;190m'
+  fi
+  seven_segment="${s_color}${seven_int}${RESET}${DIM_GRAY}/${seven_expected}${RESET}"
+  if [ -n "$rate_segment" ]; then
+    rate_segment="${rate_segment}${DIM_GRAY} · ${RESET}${seven_segment}"
+  else
+    rate_segment="${seven_segment}"
+  fi
+fi
+
+# ---- prompt cache: clock time when it expires ----------------------------
+# A clock time instead of a countdown, because the status line only redraws
+# when something happens, so a countdown would freeze.
+cache_segment=""
+if [ -n "$cache_exp" ]; then
+  now=$(date +%s)
+  left=$((cache_exp - now))
+  if [ "$cache_warm" != "True" ] || [ "$left" -le 0 ]; then
+    cache_segment="${DIM_GRAY}○${RESET}"
+  else
+    # Blue fades in 4 steps, not evenly: first 10% of the lifetime = "fresh",
+    # last 10% = "hurry". For a 1h cache: fresh 6 min, middle split at 30 min,
+    # last 6 min.
+    pct_left=$((left * 100 / cache_ttl))
+    if [ "$pct_left" -ge 90 ]; then
+      c_color=$'\033[38;2;200;225;255m'
+    elif [ "$pct_left" -ge 50 ]; then
+      c_color=$'\033[38;2;120;170;255m'
+    elif [ "$pct_left" -ge 10 ]; then
+      c_color=$'\033[38;2;50;110;230m'
+    else
+      c_color=$'\033[38;2;30;60;160m'
+    fi
+    cache_segment="${c_color}$(date -d "@$cache_exp" +%H:%M)${RESET}"
   fi
 fi
 
@@ -169,22 +355,39 @@ velocity_segment="${GREEN}+${lines_added}${RESET}${DIM_GRAY}/${RESET}${RED}-${li
 # ---- cumulative tokens -----------------------------------------------------
 tokens_segment="${BLUE}↑${tok_in} ↓${tok_out}${RESET}" #  ⇄ ${tok_cached}
 
-# ---- model + effort ---------------------------------------------------------
-model_segment="${MAGENTA}${model_name}"
-if [ -n "$effort" ]; then
-  model_segment="${model_segment} (${effort})"
+# ---- model, colored by effort -----------------------------------------------
+# lavender -> purple -> magenta -> pink -> red as effort goes up
+case "$effort" in
+  low)  m_color=$'\033[1;38;2;200;170;255m' ;;
+  med)  m_color=$'\033[1;38;2;160;90;255m' ;;
+  high) m_color=$'\033[1;38;2;230;60;220m' ;;
+  extr) m_color=$'\033[1;38;2;255;60;150m' ;;
+  max)  m_color=$'\033[1;38;2;255;20;20m' ;;
+  *)    m_color="$MAGENTA" ;;
+esac
+# /fast on: underline the model name, effort color stays
+if [ "$fast_mode" = "True" ]; then
+  m_color="${m_color}"$'\033[4m'
 fi
-model_segment="${model_segment}${RESET}"
+model_segment="${m_color}${model_name}${RESET}"
 
 # ---- assemble -----------------------------------------------------------
 parts=()
 parts+=("${BOLD_YELLOW}${repo_name}${RESET}")
 if [ -n "$branch" ]; then
-  parts+=("${BOLD_CYAN}🌿 (${branch})${RESET}")
+  # open PR for this branch, if Claude Code knows of one: "(main) #42"
+  if [ -n "$pr_number" ]; then
+    parts+=("${BRANCH}(${branch}${dirty}) #${pr_number}${RESET}")
+  else
+    parts+=("${BRANCH}(${branch}${dirty})${RESET}")
+  fi
 fi
 parts+=("${bar}")
 if [ -n "$rate_segment" ]; then
   parts+=("${rate_segment}")
+fi
+if [ -n "$cache_segment" ]; then
+  parts+=("${cache_segment}")
 fi
 if [ -n "$cost_segment" ]; then
   parts+=("${cost_segment}")
@@ -192,7 +395,13 @@ fi
 parts+=("${velocity_segment}")
 parts+=("${tokens_segment}")
 parts+=("${model_segment}")
-parts+=("${BOLD_YELLOW}${GREEN}MSB")
+# MSB = Remote Control indicator: green when connected, red when off.
+# Claude Code sets CLAUDE_CODE_BRIDGE_SESSION_ID only while Remote Control is active.
+if [ -n "$CLAUDE_CODE_BRIDGE_SESSION_ID" ]; then
+  parts+=("${BOLD_YELLOW}${GREEN}MSB${RESET}")
+else
+  parts+=("${BOLD_YELLOW}${RED}MSB${RESET}")
+fi
 
 output=""
 for i in "${!parts[@]}"; do
@@ -203,3 +412,4 @@ for i in "${!parts[@]}"; do
 done
 
 printf "%s\n" "$output"
+#
